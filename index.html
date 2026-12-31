@@ -140,6 +140,13 @@
       text-transform: uppercase; padding: 5px 12px; border-radius: 50px;
       backdrop-filter: blur(4px);
     }
+    .btn-store {
+      display: block; width: 100%; margin-bottom: 8px; padding: 10px 0;
+      border: 1.5px solid var(--rose); border-radius: 50px; color: var(--rose-dk);
+      font-size: 13px; font-weight: 500; letter-spacing: 1px; text-transform: uppercase;
+      text-align: center; text-decoration: none;
+    }
+    .btn-store:hover { background: var(--pink-soft); }
     .btn-taken {
       width: 100%; background: #e2d2d8; color: #987080;
       border: none; border-radius: 50px; padding: 11px 0;
@@ -159,6 +166,14 @@
       transition: transform .2s;
     }
     #btnAdmin:hover { transform: scale(1.12); }
+    #btnOrders, #btnLogout {
+      position: fixed; right: 24px; width: 50px; height: 50px; border-radius: 50%;
+      background: white; color: var(--rose-dk); border: 1.5px solid var(--rose-pale);
+      font-size: 20px; cursor: pointer; z-index: 200; box-shadow: 0 4px 18px var(--shadow);
+      display: none; align-items: center; justify-content: center;
+    }
+    #btnOrders { bottom: 84px; }
+    #btnLogout { bottom: 144px; }
 
     /* ── LOADING ── */
     .loading { text-align: center; padding: 80px 24px; }
@@ -189,16 +204,6 @@
     .swal2-styled { border-radius: 50px !important; }
     #previewImg { width: 100%; height: 150px; object-fit: cover; border-radius: 10px; margin-top: 8px; display: none; }
 
-    /* ── SETUP WARNING ── */
-    .setup-warning {
-      background: #fff3cd; border: 2px solid #ffc107; border-radius: 14px;
-      padding: 20px 24px; margin: 24px auto; max-width: 700px;
-      font-family: 'Jost', sans-serif; font-size: 14px; color: #856404;
-      line-height: 1.6;
-    }
-    .setup-warning strong { display: block; font-size: 16px; margin-bottom: 8px; }
-    .setup-warning code { background: rgba(0,0,0,.08); padding: 2px 6px; border-radius: 4px; font-size: 13px; }
-
     .empty { text-align: center; padding: 60px 24px; font-family: 'Cormorant Garamond', serif; font-size: 18px; font-style: italic; color: var(--text-mid); }
 
     @media (max-width: 600px) {
@@ -227,6 +232,8 @@
 </main>
 
 <button id="btnAdmin" title="Cadastrar Produto">＋</button>
+<button id="btnOrders" title="Pedidos">📋</button>
+<button id="btnLogout" title="Sair">⎋</button>
 
 <footer>
   <span class="secret" id="secretBtn" title="">🌸</span>
@@ -235,15 +242,18 @@
 
 <!-- External SDKs -->
 <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
-<script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
 
 <script type="module">
-import { initializeApp }       from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
-import { getFirestore, collection, getDocs, doc, updateDoc,
-         addDoc, deleteDoc, writeBatch, query, orderBy }
-                               from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
-import { getStorage, ref as storageRef, uploadBytes, getDownloadURL }
-                               from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-storage.js';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import { getFirestore, collection, onSnapshot, getDocs, doc, updateDoc, addDoc, deleteDoc,
+         writeBatch, query, orderBy, deleteField, serverTimestamp }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { getStorage, ref as storageRef, uploadBytes, getDownloadURL, deleteObject }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-storage.js';
+import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
+import { getFunctions, httpsCallable }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js';
 
 const FIREBASE_CONFIG = {
   apiKey: "AIzaSyDrWu32aElXQ1RNvIAn2yzJdkyRxLmQUoE",
@@ -254,15 +264,6 @@ const FIREBASE_CONFIG = {
   appId: "1:336505052950:web:255c2237f5dac6ef747a37",
   measurementId: "G-GBPYH4FNML"
 };
-
-
-const EMAILJS_PUBLIC_KEY  = 'NwdXpXvAy9BI-nu4N';
-const EMAILJS_SERVICE_ID  = 'service_lo8eqtl';
-const EMAILJS_TEMPLATE_ID = 'template_viydnkg';
-
-const ADMIN_PIN = '140326';
-
-/* ══════════════════════════════════════════════════════════════════ */
 
 const CAT_ICONS = { 'Cozinha':'🍳','Sala':'🛋️','Quarto':'🛏️','Banheiro':'🚿','Lavanderia':'🧺','Outros':'✨' };
 const INITIAL_PRODUCTS = [
@@ -292,102 +293,83 @@ const INITIAL_PRODUCTS = [
 ];
 
 /* ── STATE ── */
-let db, storage, allProducts = [], activeFilter = 'all';
+let db, storage, auth, functions, allProducts = [], activeFilter = 'all';
 let adminUnlocked = false, secretCount = 0, secretTimer = null;
-let CONFIGURED = FIREBASE_CONFIG.apiKey !==  'AIzaSyDrWu32aElXQ1RNvIAn2yzJdkyRxLmQUoE';
-CONFIGURED = true;
+let productsLoaded = false, seedOffered = false;
+
 /* ── INIT ── */
-if (!CONFIGURED) {
-  showSetupWarning();
-} else {
-  try {
-    const app = initializeApp(FIREBASE_CONFIG);
-    db      = getFirestore(app);
-    storage = getStorage(app);
-    emailjs.init(EMAILJS_PUBLIC_KEY);
-    loadProducts();
-  } catch (e) {
-    document.getElementById('catalog').innerHTML =
-      `<p class="empty">Erro ao conectar com Firebase: ${e.message}</p>`;
-  }
+try {
+  const app = initializeApp(FIREBASE_CONFIG);
+  db        = getFirestore(app);
+  storage   = getStorage(app);
+  auth      = getAuth(app);
+  functions = getFunctions(app); // us-central1
+  loadProducts();
+  onAuthStateChanged(auth, user => {
+    adminUnlocked = !!user;
+    ['btnAdmin', 'btnOrders', 'btnLogout'].forEach(id => {
+      document.getElementById(id).style.display = adminUnlocked ? 'flex' : 'none';
+    });
+    if (productsLoaded) { renderCatalog(); offerSeed(); }
+  });
+} catch (e) {
+  document.getElementById('catalog').innerHTML = `<p class="empty">Erro ao conectar com Firebase: ${h(e.message)}</p>`;
 }
 
-function showSetupWarning() {
-  document.getElementById('catalog').innerHTML = `
-    <div class="setup-warning">
-      <strong>⚙️ Configure as chaves antes de publicar</strong>
-      Abra o arquivo <code>index.html</code> e preencha as três seções de configuração no início do script:<br/><br/>
-      <b>1. Firebase</b> — acesse <a href="https://console.firebase.google.com" target="_blank">console.firebase.google.com</a>, crie um projeto, adicione um app Web e copie o <code>firebaseConfig</code>.<br/>
-      Ative <b>Firestore Database</b> e <b>Storage</b> no projeto. Nas regras do Firestore e Storage, permita leitura e escrita pública.<br/><br/>
-      <b>2. EmailJS</b> — acesse <a href="https://emailjs.com" target="_blank">emailjs.com</a>, crie uma conta gratuita, conecte seu e-mail, crie um template com as variáveis: <code>{{product_name}}</code>, <code>{{product_price}}</code>, <code>{{chosen_by}}</code>, <code>{{phone}}</code>, <code>{{chosen_at}}</code>.<br/><br/>
-      <b>3. PIN</b> — defina um PIN para o painel admin (padrão: <code>1234</code>).
-    </div>
-  `;
-}
-
-/* ── LOAD ── */
-async function loadProducts() {
-  try {
-    const snap = await getDocs(query(collection(db, 'products'), orderBy('createdAt', 'asc')));
+/* ── LOAD (tempo real) ── */
+function loadProducts() {
+  onSnapshot(query(collection(db, 'products'), orderBy('createdAt', 'asc')), snap => {
     allProducts = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-
-    if (allProducts.length === 0) {
-      // First run — offer to seed
-      const res = await Swal.fire({
-        title: '<span style="font-family:\'Great Vibes\',cursive;font-size:26px;color:#b03a60">Primero acesso!</span>',
-        html: '<p style="font-family:\'Cormorant Garamond\',serif;font-size:16px">O catálogo está vazio. Deseja importar os <b>23 produtos do PDF</b> automaticamente?</p>',
-        confirmButtonText: 'Sim, importar!',
-        confirmButtonColor: '#d4547a',
-        cancelButtonText: 'Não, vou adicionar manualmente',
-        showCancelButton: true,
-        cancelButtonColor: '#e0b8c8',
-      });
-      if (res.isConfirmed) await seedProducts();
-      else { buildFilters(); renderCatalog(); return; }
-    }
-
+    productsLoaded = true;
     buildFilters();
     renderCatalog();
-  } catch (e) {
+    offerSeed();
+  }, e => {
     document.getElementById('catalog').innerHTML =
-      `<p class="empty">Erro ao carregar produtos. Verifique as regras do Firestore.<br/><small>${e.message}</small></p>`;
-  }
+      `<p class="empty">Erro ao carregar produtos. Verifique as regras do Firestore.<br/><small>${h(e.message)}</small></p>`;
+  });
 }
 
-async function seedProducts() {
-  Swal.fire({ title: 'Importando…', allowOutsideClick: false, showConfirmButton: false });
-  const batch = writeBatch(db);
-  INITIAL_PRODUCTS.forEach(p => {
-    const ref = doc(collection(db, 'products'));
-    batch.set(ref, { ...p, image: '', available: true, chosen_by: null, chosen_phone: null, chosen_at: null, createdAt: Date.now() });
+async function offerSeed() {
+  if (!adminUnlocked || seedOffered || allProducts.length) return;
+  seedOffered = true;
+  const res = await Swal.fire({
+    title: '<span style="font-family:\'Great Vibes\',cursive;font-size:26px;color:#b03a60">Primeiro acesso!</span>',
+    html: `<p style="font-family:'Cormorant Garamond',serif;font-size:16px">O catálogo está vazio. Deseja importar os <b>${INITIAL_PRODUCTS.length} produtos do PDF</b> automaticamente?</p>`,
+    confirmButtonText: 'Sim, importar!', confirmButtonColor: '#d4547a',
+    cancelButtonText: 'Não, vou adicionar manualmente', showCancelButton: true, cancelButtonColor: '#e0b8c8',
   });
-  await batch.commit();
-  const snap = await getDocs(query(collection(db, 'products'), orderBy('createdAt', 'asc')));
-  allProducts = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-  buildFilters();
-  renderCatalog();
-  Swal.fire({ icon:'success', title:'23 produtos importados!', timer:2000, showConfirmButton:false });
+  if (!res.isConfirmed) return;
+  await run(async () => {
+    const batch = writeBatch(db);
+    INITIAL_PRODUCTS.forEach(p => batch.set(doc(collection(db, 'products')),
+      { ...p, image: '', imagePath: '', available: true, chosen_by: null, chosen_at: null, createdAt: Date.now() }));
+    await batch.commit();
+  }, 'Produtos importados!');
 }
 
 /* ── FILTERS ── */
 function buildFilters() {
   const cats = [...new Set(allProducts.map(p => p.category))];
-  const bar  = document.getElementById('filterBar');
-  bar.innerHTML = '<button class="filter-btn active" data-cat="all">Todos</button>';
-  cats.forEach(cat => {
+  if (!cats.includes(activeFilter)) activeFilter = 'all';
+  const bar = document.getElementById('filterBar');
+  bar.innerHTML = '';
+  ['all', ...cats].forEach(cat => {
     const b = document.createElement('button');
-    b.className = 'filter-btn'; b.dataset.cat = cat;
-    b.textContent = (CAT_ICONS[cat] || '🎁') + ' ' + cat;
+    b.className = 'filter-btn' + (cat === activeFilter ? ' active' : '');
+    b.dataset.cat = cat;
+    b.textContent = cat === 'all' ? 'Todos' : (CAT_ICONS[cat] || '🎁') + ' ' + cat;
     bar.appendChild(b);
   });
-  bar.addEventListener('click', e => {
-    if (!e.target.matches('.filter-btn')) return;
-    document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
-    e.target.classList.add('active');
-    activeFilter = e.target.dataset.cat;
-    renderCatalog();
-  });
 }
+
+document.getElementById('filterBar').addEventListener('click', e => {
+  if (!e.target.matches('.filter-btn')) return;
+  document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+  e.target.classList.add('active');
+  activeFilter = e.target.dataset.cat;
+  renderCatalog();
+});
 
 /* ── RENDER ── */
 function renderCatalog() {
@@ -427,7 +409,7 @@ function makeCard(p) {
     : `<div class="card-placeholder">${CAT_ICONS[p.category]||'🎁'}</div>`;
   const badge  = p.available ? '' : '<span class="badge-unavailable">Indisponível</span>';
   const action = p.available
-    ? `<button class="btn-choose" data-id="${h(p.id)}">Escolher este presente</button>`
+    ? `${isWebUrl(p.buyUrl) ? `<a class="btn-store" href="${h(p.buyUrl)}" target="_blank" rel="noopener noreferrer">Comprar na loja</a>` : ''}<button class="btn-choose" data-id="${h(p.id)}">${isWebUrl(p.buyUrl) ? 'Pagar o valor' : 'Escolher este presente'}</button>`
     : `<button class="btn-taken" disabled>Indisponível</button>${p.chosen_by ? `<p class="taken-by">Escolhido por ${h(p.chosen_by)}</p>` : ''}`;
 
   card.innerHTML = `${badge}${imgHtml}<div class="card-body"><p class="card-cat">${h(p.category)}</p><h3 class="card-name">${h(p.name)}</h3><p class="card-price"><sup>R$</sup>${price}</p>${action}</div>`;
@@ -438,11 +420,15 @@ function makeCard(p) {
 }
 
 function addAdminActions(card, p) {
-  const del = document.createElement('button');
-  del.textContent = '🗑 Remover';
-  del.style.cssText = 'width:100%;margin-top:6px;background:none;border:1.5px solid #e0b8c8;border-radius:50px;padding:7px;font-size:12px;cursor:pointer;color:#b07090;font-family:Jost,sans-serif';
-  del.addEventListener('click', () => deleteProduct(p.id, p.name));
-  card.querySelector('.card-body').appendChild(del);
+  [['✏️ Editar', () => productForm(p)],
+   [p.available ? '✔ Marcar indisponível' : '↺ Liberar', () => toggleAvailable(p)],
+   ['🗑 Remover', () => deleteProduct(p)]].forEach(([label, action]) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.style.cssText = 'width:100%;margin-top:6px;background:none;border:1.5px solid #e0b8c8;border-radius:50px;padding:7px;font-size:12px;cursor:pointer;color:#b07090;font-family:Jost,sans-serif';
+    b.addEventListener('click', action);
+    card.querySelector('.card-body').appendChild(b);
+  });
 }
 
 /* ── CHOOSE ── */
@@ -494,110 +480,112 @@ async function chooseProduct(id) {
   });
   if (!c2.isConfirmed) return;
 
-  // 2. Tela de carregamento enquanto chama o servidor
-  Swal.fire({ 
-    title: 'Preparando o presente…', 
-    html: '<div class="dots" style="margin-bottom:15px"><span></span><span></span><span></span></div><p style="font-family:\'Jost\',sans-serif;font-size:14px;color:#b07090">Conectando ao Mercado Pago...</p>', 
-    allowOutsideClick: false, 
-    showConfirmButton: false,
+  Swal.fire({
+    title: 'Preparando o presente…',
+    html: '<p style="font-family:\'Jost\',sans-serif;font-size:14px;color:#b07090">Conectando ao Mercado Pago...</p>',
+    allowOutsideClick: false, showConfirmButton: false,
     didOpen: () => Swal.showLoading()
   });
 
   try {
-    const now = new Date().toLocaleDateString('pt-BR', { day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit' });
-    
-    // Salva a "intenção de compra" no banco, mas NÃO marca como unavailable ainda.
-    // Assim você tem o contato da pessoa salva caso ela feche o Mercado Pago sem pagar.
-    await updateDoc(doc(db, 'products', id), {
-      intent_by: value.name,
-      intent_phone: value.phone,
-      intent_at: now
-    });
-
-    // 3. Chama a Firebase Function para criar o link
     const criarPagamento = httpsCallable(functions, 'criarPagamento');
-    const resposta = await criarPagamento({
-      id: p.id,
-      nome: p.name,
-      preco: p.price
-    });
-
-    // 4. Redireciona o usuário para o Mercado Pago
+    const resposta = await criarPagamento({ id: p.id, guestName: value.name, guestPhone: value.phone });
     window.location.href = resposta.data.init_point;
-
   } catch (e) {
-    console.error("Erro na integração:", e);
-    Swal.fire({ 
-      icon: 'error', 
-      title: 'Oops!', 
-      text: 'Não foi possível conectar com o banco. Tente novamente.', 
-      confirmButtonColor: '#d4547a' 
-    });
+    console.error('Erro na integração:', e);
+    const known = ['functions/not-found', 'functions/failed-precondition'].includes(e.code);
+    Swal.fire({ icon: 'error', title: 'Oops!', confirmButtonColor: '#d4547a',
+      text: known ? e.message : 'Não foi possível gerar o pagamento. Tente novamente.' });
   }
 }
 
-/* ── ADMIN — SECRET ── */
+/* ── ADMIN — LOGIN ── */
 document.getElementById('secretBtn').addEventListener('click', () => {
   secretCount++;
   clearTimeout(secretTimer);
   secretTimer = setTimeout(() => { secretCount = 0; }, 2500);
-  if (secretCount >= 5) { secretCount = 0; unlockAdmin(); }
+  if (secretCount >= 5) { secretCount = 0; adminUnlocked ? productForm() : login(); }
 });
+document.getElementById('btnAdmin').addEventListener('click', () => productForm());
+document.getElementById('btnOrders').addEventListener('click', showOrders);
+document.getElementById('btnLogout').addEventListener('click', () => signOut(auth));
 
-async function unlockAdmin() {
-  if (adminUnlocked) { openAdmin(); return; }
-  const { value: pin } = await Swal.fire({
+async function login() {
+  const { value } = await Swal.fire({
     title: '<span style="font-family:\'Cormorant Garamond\',serif;font-size:20px">Área Administrativa</span>',
-    input: 'password', inputLabel: 'PIN de acesso', inputPlaceholder: '••••',
+    html: `<div class="swal-form">
+      <label>E-mail</label><input id="adm-email" type="email" autocomplete="username" />
+      <label>Senha</label><input id="adm-pass" type="password" autocomplete="current-password" /></div>`,
     confirmButtonText: 'Entrar', confirmButtonColor: '#d4547a',
     cancelButtonText: 'Cancelar', showCancelButton: true, cancelButtonColor: '#e0b8c8',
+    showLoaderOnConfirm: true,
+    preConfirm: async () => {
+      try {
+        await signInWithEmailAndPassword(auth,
+          document.getElementById('adm-email').value.trim(), document.getElementById('adm-pass').value);
+        return true;
+      } catch {
+        Swal.showValidationMessage('Não foi possível entrar. Confira e-mail e senha.');
+        return false;
+      }
+    }
   });
-  if (!pin) return;
-  if (pin !== ADMIN_PIN) { Swal.fire({ icon:'error', title:'PIN inválido', confirmButtonColor:'#d4547a' }); return; }
-  adminUnlocked = true;
-  const btn = document.getElementById('btnAdmin');
-  btn.style.display = 'flex';
-  renderCatalog(); // re-render to show delete buttons
-  Swal.fire({ icon:'success', title:'Acesso liberado!', text:'Botão "+" ativo no canto da tela.', timer:2000, showConfirmButton:false });
+  if (value) Swal.fire({ icon: 'success', title: 'Acesso liberado!', timer: 2000, showConfirmButton: false });
 }
 
-document.getElementById('btnAdmin').addEventListener('click', openAdmin);
+/* executa uma escrita mostrando carregamento, sucesso ou erro */
+async function run(task, okTitle) {
+  Swal.fire({ title: 'Salvando…', allowOutsideClick: false, showConfirmButton: false, didOpen: () => Swal.showLoading() });
+  try {
+    await task();
+    Swal.fire({ icon: 'success', title: okTitle, timer: 2000, showConfirmButton: false });
+  } catch (e) {
+    console.error(e);
+    Swal.fire({ icon: 'error', title: 'Não foi possível salvar', text: e.message, confirmButtonColor: '#d4547a' });
+  }
+}
 
-async function openAdmin() {
-  const cats = [...new Set([...allProducts.map(p => p.category), 'Sala', 'Quarto', 'Banheiro', 'Lavanderia', 'Outros'])];
-  const catOpts = cats.map(c => `<option value="${h(c)}">${h(c)}</option>`).join('');
+/* aceita o caminho no Storage ou a URL de download (produtos antigos) */
+async function removeImage(pathOrUrl) {
+  if (!pathOrUrl) return;
+  try { await deleteObject(storageRef(storage, pathOrUrl)); }
+  catch (e) { console.warn('Imagem não removida:', e.code || e.message); }
+}
 
-  const { value: fd, isConfirmed } = await Swal.fire({
-    title: '<span style="font-family:\'Great Vibes\',cursive;font-size:28px;color:#b03a60">Cadastrar Presente</span>',
+/* ── CADASTRAR / EDITAR ── */
+async function productForm(p) {
+  const cats = [...new Set([...allProducts.map(x => x.category), 'Sala', 'Quarto', 'Banheiro', 'Lavanderia', 'Outros'])];
+  const catOpts = cats.map(c => `<option value="${h(c)}" ${p?.category === c ? 'selected' : ''}>${h(c)}</option>`).join('');
+
+  const { value: fd } = await Swal.fire({
+    title: `<span style="font-family:'Great Vibes',cursive;font-size:28px;color:#b03a60">${p ? 'Editar' : 'Cadastrar'} Presente</span>`,
     html: `
       <div class="swal-form">
         <label>Nome do produto *</label>
-        <input id="adm-name" type="text" placeholder="Ex: Jogo de panelas" />
+        <input id="adm-name" type="text" placeholder="Ex: Jogo de panelas" value="${h(p?.name)}" />
         <label>Valor (R$) *</label>
-        <input id="adm-price" type="number" placeholder="Ex: 250.00" min="0" step="0.01" />
+        <input id="adm-price" type="number" placeholder="Ex: 250.00" min="0" step="0.01" value="${h(p?.price)}" />
+        <label>Link para compra na loja (opcional)</label>
+        <input id="adm-url" type="url" placeholder="https://..." value="${h(p?.buyUrl)}" />
         <label>Categoria</label>
         <select id="adm-cat"><option value="__nova__">+ Nova categoria…</option>${catOpts}</select>
         <input id="adm-newcat" type="text" placeholder="Nome da nova categoria" style="display:none;margin-top:8px" />
-        <label>Foto do produto</label>
+        <label>${p ? 'Trocar foto (opcional)' : 'Foto do produto'}</label>
         <input id="adm-img" type="file" accept="image/*" style="padding:6px" />
         <img id="previewImg" alt="Prévia" />
-      </div>
-    `,
+      </div>`,
     width: 480,
-    confirmButtonText: 'Cadastrar ✓',
-    confirmButtonColor: '#d4547a',
-    cancelButtonText: 'Cancelar',
-    showCancelButton: true,
-    cancelButtonColor: '#e0b8c8',
+    confirmButtonText: p ? 'Salvar ✓' : 'Cadastrar ✓', confirmButtonColor: '#d4547a',
+    cancelButtonText: 'Cancelar', showCancelButton: true, cancelButtonColor: '#e0b8c8',
     didOpen: () => {
-      document.getElementById('adm-cat').addEventListener('change', function () {
-        document.getElementById('adm-newcat').style.display = this.value === '__nova__' ? 'block' : 'none';
-      });
+      const cat = document.getElementById('adm-cat');
+      const toggle = () => { document.getElementById('adm-newcat').style.display = cat.value === '__nova__' ? 'block' : 'none'; };
+      cat.addEventListener('change', toggle);
+      toggle();
       document.getElementById('adm-img').addEventListener('change', function () {
         const f = this.files[0]; if (!f) return;
-        const r = new FileReader();
-        r.onload = e => { const img = document.getElementById('previewImg'); img.src = e.target.result; img.style.display = 'block'; };
-        r.readAsDataURL(f);
+        const img = document.getElementById('previewImg');
+        img.src = URL.createObjectURL(f); img.style.display = 'block';
       });
     },
     preConfirm: () => {
@@ -605,92 +593,136 @@ async function openAdmin() {
       const price = parseFloat(document.getElementById('adm-price').value);
       let   cat   = document.getElementById('adm-cat').value;
       const file  = document.getElementById('adm-img').files[0] || null;
-      if (cat === '__nova__') {
-        cat = document.getElementById('adm-newcat').value.trim();
-        if (!cat) { Swal.showValidationMessage('Informe o nome da nova categoria.'); return false; }
-      }
-      if (!name)        { Swal.showValidationMessage('Nome é obrigatório.'); return false; }
-      if (!price || price <= 0) { Swal.showValidationMessage('Informe um valor válido.'); return false; }
-      return { name, price, category: cat, file };
+      const buyUrl = document.getElementById('adm-url').value.trim();
+      const fail  = msg => { Swal.showValidationMessage(msg); return false; };
+      if (cat === '__nova__') cat = document.getElementById('adm-newcat').value.trim();
+      if (!cat)  return fail('Informe o nome da nova categoria.');
+      if (!name) return fail('Nome é obrigatório.');
+      if (!(price > 0)) return fail('Informe um valor válido.');
+      if (buyUrl && !isWebUrl(buyUrl)) return fail('O link deve começar com http:// ou https://');
+      if (file && !file.type.startsWith('image/')) return fail('Envie um arquivo de imagem.');
+      if (file && file.size >= 5 * 1024 * 1024) return fail('A imagem precisa ter menos de 5 MB.');
+      return { name, price, category: cat, buyUrl, file };
     }
   });
-  if (!isConfirmed || !fd) return;
+  if (!fd) return;
 
-  Swal.fire({ title:'Salvando…', allowOutsideClick:false, showConfirmButton:false });
+  await run(async () => {
+    const { file, ...data } = fd;
+    if (file) {
+      data.imagePath = `products/${Date.now()}_${file.name.replace(/[^\w.-]/g, '_')}`;
+      const sRef = storageRef(storage, data.imagePath);
+      await uploadBytes(sRef, file);
+      data.image = await getDownloadURL(sRef);
+    }
+    if (p) {
+      await updateDoc(doc(db, 'products', p.id), data);
+      if (file) await removeImage(p.imagePath || p.image);
+    } else {
+      await addDoc(collection(db, 'products'),
+        { image: '', imagePath: '', ...data, available: true, chosen_by: null, chosen_at: null, createdAt: Date.now() });
+    }
+  }, p ? 'Produto atualizado!' : 'Produto cadastrado!');
+}
 
-  let imageUrl = '';
-  if (fd.file) {
-    const sRef = storageRef(storage, `products/${Date.now()}_${fd.file.name}`);
-    await uploadBytes(sRef, fd.file);
-    imageUrl = await getDownloadURL(sRef);
-  }
-
-  const docRef = await addDoc(collection(db, 'products'), {
-    name: fd.name, category: fd.category, price: fd.price,
-    image: imageUrl, available: true,
-    chosen_by: null, chosen_phone: null, chosen_at: null,
-    createdAt: Date.now()
+/* ── DISPONIBILIDADE ── */
+async function toggleAvailable(p) {
+  const res = await Swal.fire({
+    title: p.available ? 'Marcar como indisponível?' : 'Liberar presente?',
+    text: p.name,
+    input: p.available ? 'text' : undefined,
+    inputPlaceholder: 'Quem presenteou (opcional)',
+    confirmButtonText: 'Confirmar', confirmButtonColor: '#d4547a',
+    cancelButtonText: 'Cancelar', showCancelButton: true, cancelButtonColor: '#e0b8c8',
   });
-
-  allProducts.push({ id: docRef.id, name: fd.name, category: fd.category, price: fd.price, image: imageUrl, available: true, chosen_by: null });
-  buildFilters();
-  renderCatalog();
-  Swal.fire({ icon:'success', title:'Produto cadastrado!', timer:2000, showConfirmButton:false });
+  if (!res.isConfirmed) return;
+  await run(() => updateDoc(doc(db, 'products', p.id), {
+    available: !p.available,
+    chosen_by: p.available ? (res.value.trim() || null) : null,
+    chosen_at: p.available ? new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : null,
+    order_id: null,
+  }), 'Atualizado!');
 }
 
 /* ── DELETE ── */
-async function deleteProduct(id, name) {
+async function deleteProduct(p) {
   const res = await Swal.fire({
     title: 'Remover produto?',
-    html: `<p style="font-family:'Cormorant Garamond',serif;font-size:16px">Remover <b>${h(name)}</b> do catálogo?</p>`,
+    html: `<p style="font-family:'Cormorant Garamond',serif;font-size:16px">Remover <b>${h(p.name)}</b> do catálogo?</p>`,
     icon: 'warning',
-    confirmButtonText: 'Sim, remover',
-    confirmButtonColor: '#d4547a',
-    cancelButtonText: 'Cancelar',
-    showCancelButton: true,
-    cancelButtonColor: '#e0b8c8',
+    confirmButtonText: 'Sim, remover', confirmButtonColor: '#d4547a',
+    cancelButtonText: 'Cancelar', showCancelButton: true, cancelButtonColor: '#e0b8c8',
   });
   if (!res.isConfirmed) return;
-  await deleteDoc(doc(db, 'products', id));
-  allProducts = allProducts.filter(p => p.id !== id);
-  buildFilters();
-  renderCatalog();
+  await run(async () => {
+    await deleteDoc(doc(db, 'products', p.id));
+    await removeImage(p.imagePath || p.image);
+  }, 'Produto removido!');
+}
+
+/* ── PEDIDOS ── */
+async function showOrders() {
+  let orders;
+  try {
+    const snap = await getDocs(query(collection(db, 'orders'), orderBy('createdAt', 'desc')));
+    orders = snap.docs.map(d => d.data());
+  } catch (e) {
+    Swal.fire({ icon: 'error', title: 'Erro ao listar pedidos', text: e.message });
+    return;
+  }
+  const status = { pending: 'Pendente', approved: 'Pago', duplicate: 'Em dobro: estornar', legacy: 'Contato antigo' };
+  const rows = orders.map(o => `<tr>${[
+    o.guestName, o.guestPhone || '—', o.productName,
+    'R$ ' + Number(o.price).toLocaleString('pt-BR', { minimumFractionDigits: 2 }),
+    status[o.status] || o.status,
+    o.createdAt?.toDate().toLocaleString('pt-BR') || '—'
+  ].map(v => `<td style="padding:6px;border-bottom:1px solid #f0d0dc">${h(v)}</td>`).join('')}</tr>`).join('');
+  const hasOld = allProducts.some(p => ['chosen_phone', 'intent_by', 'intent_phone', 'intent_at'].some(k => k in p));
+
+  const res = await Swal.fire({
+    title: 'Pedidos', width: 800,
+    html: rows
+      ? `<div style="overflow:auto;max-height:60vh"><table style="width:100%;font-size:13px;border-collapse:collapse;text-align:left">
+         <tr><th>Nome</th><th>Telefone</th><th>Produto</th><th>Valor</th><th>Status</th><th>Data</th></tr>${rows}</table></div>`
+      : 'Nenhum pedido ainda.',
+    confirmButtonText: 'Fechar', confirmButtonColor: '#d4547a',
+    showDenyButton: hasOld, denyButtonText: 'Limpar telefones antigos',
+  });
+  if (res.isDenied) await cleanOldContacts();
+}
+
+/* copia os contatos antigos para orders e apaga os campos públicos */
+async function cleanOldContacts() {
+  await run(async () => {
+    const batch = writeBatch(db);
+    allProducts.forEach(p => {
+      if (!['chosen_phone', 'intent_by', 'intent_phone', 'intent_at'].some(k => k in p)) return;
+      const phone = [p.chosen_phone, p.intent_phone].find(v => v && v !== 'Não informado') || '';
+      if (phone || p.intent_by) {
+        batch.set(doc(db, 'orders', `legacy_${p.id}`), {
+          productId: p.id, productName: p.name, price: Number(p.price),
+          guestName: p.intent_by || p.chosen_by || 'Não informado', guestPhone: phone,
+          status: 'legacy', createdAt: serverTimestamp(),
+        });
+      }
+      batch.update(doc(db, 'products', p.id), {
+        chosen_phone: deleteField(), intent_by: deleteField(),
+        intent_phone: deleteField(), intent_at: deleteField(),
+      });
+    });
+    await batch.commit();
+  }, 'Telefones removidos do catálogo!');
 }
 
 /* ── UTIL ── */
-function h(s) {
-  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+/* aceita só http/https (bloqueia links como javascript:) */
+function isWebUrl(s) {
+  try { return ['http:', 'https:'].includes(new URL(s).protocol); }
+  catch { return false; }
 }
 
-import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
-
-const functions = getFunctions();
-
-async function handlePagamento(produto) {
-  // 1. Feedback visual
-  Swal.fire({ 
-    title: 'Processando...', 
-    text: 'Estamos gerando seu link de pagamento seguro.',
-    allowOutsideClick: false,
-    didOpen: () => Swal.showLoading() 
-  });
-
-  try {
-    // 2. Chama a Cloud Function
-    const criarPagamento = httpsCallable(functions, 'criarPagamento');
-    const result = await criarPagamento({
-      id: produto.id,
-      nome: produto.name,
-      preco: produto.price
-    });
-
-    // 3. Redireciona o convidado para o Mercado Pago
-    window.location.href = result.data.init_point;
-
-  } catch (error) {
-    console.error(error);
-    Swal.fire('Oops!', 'Houve um erro ao gerar o pagamento. Tente novamente.', 'error');
-  }
+function h(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 </script>
 </body>

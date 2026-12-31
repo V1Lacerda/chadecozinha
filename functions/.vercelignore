@@ -1,0 +1,5 @@
+functions/
+firebase.json
+.firebaserc
+firestore.rules
+storage.rules

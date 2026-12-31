@@ -1,82 +1,193 @@
-const functions = require("firebase-functions");
+const {onCall, onRequest, HttpsError} =
+  require("firebase-functions/v2/https");
+const {defineSecret} = require("firebase-functions/params");
 const admin = require("firebase-admin");
-const { MercadoPagoConfig, Preference } = require("mercadopago");
-const cors = require("cors")({ origin: true });
+const {MercadoPagoConfig, Preference} = require("mercadopago");
 
 admin.initializeApp();
 const db = admin.firestore();
-const client = new MercadoPagoConfig({ accessToken: "APP_USR-390019337654474-042021-e3b83af756c2a4b04e78ad53573c4f2f-3141252060" });
 
-exports.criarPagamento = functions.https.onRequest((req, res) => {
-  return cors(req, res, async () => {
-    // O SDK do Firebase no Frontend envia os dados dentro de "data"
-    // Caso você use o httpsCallable, o body chega como { data: { ... } }
-    const input = req.body.data || req.body; 
+const MP_TOKEN = defineSecret("MERCADOPAGO_ACCESS_TOKEN");
+const EMAILJS_KEY = defineSecret("EMAILJS_PRIVATE_KEY");
 
-    const preference = new Preference(client);
-    const body = {
-      items: [{
-        id: input.id,
-        title: input.nome,
-        quantity: 1,
-        unit_price: Number(input.preco),
-        currency_id: "BRL",
-      }],
-      external_reference: input.id,
-      back_urls: {
-        success: "https://v1lacerda.github.io/chadecozinha/agradecimento",
-      },
-      auto_return: "approved",
-    };
+const SITE_URL = "https://chadecozinha-eosin.vercel.app";
+const WEBHOOK_URL =
+  "https://us-central1-chacozinha-68464.cloudfunctions.net/webhookMP";
+const ORIGINS = process.env.FUNCTIONS_EMULATOR ?
+  [SITE_URL, /^http:\/\/localhost(:\d+)?$/] : [SITE_URL];
 
-    try {
-      const result = await preference.create({ body });
-      // Retornamos no formato que o httpsCallable espera receber
-      res.status(200).send({ data: { init_point: result.init_point } });
-    } catch (e) {
-      console.error("Erro MP:", e);
-      res.status(500).send({ data: { error: e.message } });
-    }
-  });
-});
+const text = (value, max) =>
+  typeof value === "string" ? value.trim().slice(0, max) : "";
 
-exports.webhookMP = functions.https.onRequest(async (req, res) => {
-  const paymentId = req.query["data.id"] || (req.body.data && req.body.data.id);
+exports.criarPagamento = onCall(
+    {secrets: [MP_TOKEN], cors: ORIGINS},
+    async (request) => {
+      const data = request.data || {};
+      const id = text(data.id, 100);
+      const guestName = text(data.guestName, 100);
+      const guestPhone = text(data.guestPhone, 30);
 
-  if (paymentId) {
-    try {
-      const response = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
-        headers: {"Authorization": `Bearer ${client.accessToken}`},
+      if (!id || id.includes("/") || !guestName) {
+        throw new HttpsError("invalid-argument", "Informe presente e nome.");
+      }
+
+      const snap = await db.collection("products").doc(id).get();
+      if (!snap.exists) {
+        throw new HttpsError("not-found", "Presente não encontrado.");
+      }
+      const product = snap.data();
+      if (product.available !== true) {
+        throw new HttpsError(
+            "failed-precondition", "Este presente já foi escolhido.");
+      }
+      const price = Number(product.price);
+      if (!(price > 0)) {
+        throw new HttpsError("failed-precondition", "Presente sem preço.");
+      }
+
+      const orderRef = db.collection("orders").doc();
+      await orderRef.set({
+        productId: id,
+        productName: product.name,
+        price,
+        guestName,
+        guestPhone,
+        status: "pending",
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
       });
-      const paymentData = await response.json();
 
-      if (paymentData.status === "approved") {
-        const docId = paymentData.external_reference;
-        
-        // --- NOVIDADE: BUSCAR O NOME QUE VOCÊ SALVOU NO FIREBASE ---
-        const docRef = db.collection("products").doc(docId);
-        const docSnap = await docRef.get();
-        const productData = docSnap.data();
+      try {
+        const client = new MercadoPagoConfig({accessToken: MP_TOKEN.value()});
+        const result = await new Preference(client).create({body: {
+          items: [{
+            id,
+            title: product.name,
+            quantity: 1,
+            unit_price: price,
+            currency_id: "BRL",
+          }],
+          external_reference: orderRef.id,
+          back_urls: {success: `${SITE_URL}/agradecimento`},
+          auto_return: "approved",
+          notification_url: `${WEBHOOK_URL}?source_news=webhooks`,
+        }});
+        return {init_point: result.init_point};
+      } catch (error) {
+        console.error("Erro MP:", error);
+        throw new HttpsError("internal", "Falha ao gerar o pagamento.");
+      }
+    });
 
-        // Se existir um intent_by (nome que o convidado digitou), usamos ele. 
-        // Caso contrário, tentamos o nome do MP ou "Convidado".
-        const nomeFinal = productData.intent_by || paymentData.payer.first_name || "Convidado";
-        const telefoneFinal = productData.intent_phone || "Não informado";
+const sendEmail = async (order, duplicate, date) => {
+  const prefix = duplicate ? "PAGAMENTO EM DOBRO (estornar): " : "";
+  const response = await fetch("https://api.emailjs.com/api/v1.0/email/send", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      service_id: "service_lo8eqtl",
+      template_id: "template_viydnkg",
+      user_id: "NwdXpXvAy9BI-nu4N",
+      accessToken: EMAILJS_KEY.value(),
+      template_params: {
+        product_name: prefix + order.productName,
+        product_price: Number(order.price).toFixed(2).replace(".", ","),
+        chosen_by: order.guestName,
+        phone: order.guestPhone || "Não informado",
+        chosen_at: date,
+      },
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`EmailJS ${response.status}: ${await response.text()}`);
+  }
+};
 
-        await docRef.update({
-          available: false,
-          chosen_by: nomeFinal, // <--- Agora salva o nome real!
-          chosen_phone: telefoneFinal,
-          chosen_at: new Date().toLocaleString("pt-BR", {timeZone: "America/Sao_Paulo"}),
-          payment_id: paymentId,
+exports.webhookMP = onRequest(
+    {secrets: [MP_TOKEN, EMAILJS_KEY], invoker: "public"},
+    async (req, res) => {
+      const body = req.body || {};
+      const type = req.query.type || req.query.topic || body.type;
+      const paymentId = String(
+          req.query["data.id"] || (body.data && body.data.id) ||
+          req.query.id || "");
+
+      if (type !== "payment" || !/^\d+$/.test(paymentId)) {
+        res.sendStatus(200);
+        return;
+      }
+
+      try {
+        const response = await fetch(
+            `https://api.mercadopago.com/v1/payments/${paymentId}`,
+            {headers: {Authorization: `Bearer ${MP_TOKEN.value()}`}});
+        if (!response.ok) {
+          console.error("Consulta MP falhou:", response.status, paymentId);
+          // 404: id inexistente, não adianta repetir
+          res.sendStatus(response.status === 404 ? 200 : 500);
+          return;
+        }
+        const payment = await response.json();
+        const orderId = String(payment.external_reference || "");
+
+        if (payment.status !== "approved" || payment.currency_id !== "BRL" ||
+            !orderId || orderId.includes("/")) {
+          res.sendStatus(200);
+          return;
+        }
+
+        const date = new Date().toLocaleString(
+            "pt-BR", {timeZone: "America/Sao_Paulo"});
+        const orderRef = db.collection("orders").doc(orderId);
+
+        const done = await db.runTransaction(async (tx) => {
+          const orderSnap = await tx.get(orderRef);
+          if (!orderSnap.exists) return null;
+          const order = orderSnap.data();
+          if (order.status !== "pending") {
+            if (order.payment_id !== paymentId) {
+              console.warn("Outro pagamento no pedido:", orderId, paymentId);
+            }
+            return null;
+          }
+          if (!(Number(payment.transaction_amount) >= Number(order.price))) {
+            console.warn("Valor menor que o pedido:", orderId, paymentId);
+            return null;
+          }
+          const productRef = db.collection("products").doc(order.productId);
+          const productSnap = await tx.get(productRef);
+          if (!productSnap.exists) {
+            console.warn("Produto removido; estornar:", orderId, paymentId);
+            return null;
+          }
+
+          const duplicate = productSnap.data().available !== true;
+          const guestName = order.guestName ||
+            (payment.payer && payment.payer.first_name) || "Convidado";
+
+          tx.update(orderRef, {
+            status: duplicate ? "duplicate" : "approved",
+            payment_id: paymentId,
+            approved_at: admin.firestore.FieldValue.serverTimestamp(),
+          });
+          if (!duplicate) {
+            tx.update(productRef, {
+              available: false,
+              chosen_by: guestName,
+              chosen_at: date,
+              order_id: orderId,
+            });
+          }
+          return {order: {...order, guestName}, duplicate};
         });
 
-        // Enviar e-mail também com o nome correto
-        // (Código do EmailJS aqui se você o configurou...)
+        if (done) {
+          // Falha no e-mail não desfaz a compra já registrada
+          await sendEmail(done.order, done.duplicate, date)
+              .catch((error) => console.error("Erro no e-mail:", error));
+        }
+        res.sendStatus(200);
+      } catch (error) {
+        console.error("Erro no webhook:", error);
+        res.sendStatus(500);
       }
-    } catch (err) {
-      console.error("Erro no processamento do Webhook:", err);
-    }
-  }
-  res.sendStatus(200);
-});
+    });
